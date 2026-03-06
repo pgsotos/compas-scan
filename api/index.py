@@ -1,18 +1,19 @@
 import os
+from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-# Cargar variables de entorno desde .env
+# Load environment variables before any service imports
 load_dotenv()
 
-from services.cache import cache
-from core.compas_core import run_compas_scan
-from utils.db import save_scan_results
-from models.models import HealthCheckResponse, ScanResponse
-from services.observability import (
+from services.cache import cache  # noqa: E402
+from core.compas_core import run_compas_scan  # noqa: E402
+from utils.db import save_scan_results  # noqa: E402
+from models.models import HealthCheckResponse, ScanResponse  # noqa: E402
+from services.observability import (  # noqa: E402
     add_breadcrumb,
     capture_exception,
     init_sentry,
@@ -20,32 +21,38 @@ from services.observability import (
     track_scan_event,
 )
 
-# Detectar entorno para seguridad
+# Detect environment for security-sensitive behavior
 IS_PRODUCTION = os.environ.get("VERCEL_ENV") == "production"
 
-# --- Initialize Sentry BEFORE creating FastAPI app ---
-# This is required for proper FastAPI integration auto-detection
+# Initialize Sentry BEFORE creating the FastAPI app (required for auto-detection)
 init_sentry()
 
-# Inicializar FastAPI App
-# redirect_slashes=False to handle /api/ and /api same way
-# Note: Vercel passes paths WITHOUT /api/ prefix
-# We configure docs to work with /api prefix via root_path in request
+
+# --- Lifespan (replaces deprecated on_event) ---
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage startup and shutdown of application services."""
+    await cache.connect()
+    yield
+    await cache.close()
+
+
+# --- App Initialization ---
 app = FastAPI(
     title="CompasScan API",
-    description="Herramienta de inteligencia competitiva AI-First usando Gemini y Google Search",
+    description="AI-first competitive intelligence tool powered by Gemini and Brave Search",
     version="2.0.0",
-    docs_url="/docs",  # Internal path (Vercel passes /docs without /api/)
-    redoc_url="/redoc",  # Internal path
-    redirect_slashes=False,  # Don't redirect /api/ to /api
+    docs_url="/docs",
+    redoc_url="/redoc",
+    redirect_slashes=False,
+    lifespan=lifespan,
 )
 
-# Create API router with /api prefix
-# Vercel routes /api/* to this file, but passes paths WITHOUT /api prefix
-# So we add prefix here to match external URLs
+# API router — Vercel routes /api/* here but strips the /api prefix,
+# so we re-add it so internal paths match external URLs.
 api_router = APIRouter(prefix="/api")
 
-# Configurar CORS
+# --- CORS ---
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -54,41 +61,23 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# --- Observability Setup ---
+# --- Observability ---
 observability_status = setup_observability(app)
 
 
-# --- Middleware for root_path in Vercel ---
-# This ensures OpenAPI schema URLs are correct when accessed via /api/*
+# --- Middleware: restore root_path for OpenAPI schema in Vercel ---
 @app.middleware("http")
-async def add_root_path(request, call_next):
-    """Add root_path to request for OpenAPI schema URLs in Vercel."""
-    # Only set root_path if request comes through /api/ prefix
+async def set_root_path_for_vercel(request, call_next):
+    """Ensure OpenAPI schema URLs are correct when served behind /api/* on Vercel."""
     if request.url.path.startswith("/api/"):
         request.scope["root_path"] = "/api"
-    response = await call_next(request)
-    return response
-
-
-# --- Lifecycle Events ---
-@app.on_event("startup")
-async def startup_event():
-    """Initialize services on startup."""
-    await cache.connect()
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    """Cleanup services on shutdown."""
-    await cache.close()
+    return await call_next(request)
 
 
 # --- Exception Handlers ---
 
-
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request, exc):
-    """Maneja excepciones HTTP con formato consistente."""
     return JSONResponse(
         status_code=exc.status_code,
         content={
@@ -101,7 +90,6 @@ async def http_exception_handler(request, exc):
 
 @app.exception_handler(Exception)
 async def general_exception_handler(request, exc):
-    """Maneja excepciones generales con seguridad en producción."""
     return JSONResponse(
         status_code=500,
         content={
@@ -112,56 +100,36 @@ async def general_exception_handler(request, exc):
     )
 
 
-# --- Endpoints ---
+# --- Core scan service function (single source of truth) ---
 
-
-@api_router.get(
-    "/", response_model=ScanResponse, summary="Escanear competidores de una marca"
-)
-@api_router.get(
-    "", response_model=ScanResponse, include_in_schema=False
-)  # Handle /api without trailing slash
-async def scan_competitors(
-    brand: str = Query(
-        ...,
-        description="Nombre o URL de la marca objetivo (ej. 'Hulu' o 'hulu.com')",
-        min_length=2,
-        example="Hulu",
-    ),
-):
+async def _execute_scan(brand: str) -> ScanResponse:
     """
-    Endpoint principal para escanear competidores de una marca.
+    Execute a full competitor scan for the given brand.
 
-    **Estrategia AI-First:**
-    1. Consulta a Gemini 2.0 Flash para obtener competidores (HDA/LDA)
-    2. Si falla, fallback a Google Search API con clasificación basada en señales
+    Strategy (AI-First with fallback):
+    1. Query Gemini 2.0 Flash for structured competitor candidates.
+    2. Validate and classify candidates (HDA / LDA / discard).
+    3. Persist results to Supabase (non-critical — failures produce warnings only).
 
-    **Parámetros:**
-    - `brand`: Nombre de la marca (ej. 'Hulu') o dominio (ej. 'hulu.com')
+    Args:
+        brand: Brand name (e.g. 'Hulu') or domain (e.g. 'hulu.com').
 
-    **Respuesta:**
-    - `HDA_Competitors`: Competidores de alto dominio/autoridad (gigantes digitales)
-    - `LDA_Competitors`: Competidores de nicho o emergentes
-    - `Discarded_Candidates`: Candidatos rechazados con razón
-    - `warnings`: Advertencias no críticas (ej. error de persistencia)
+    Returns:
+        ScanResponse with HDA/LDA competitors, discarded candidates, and optional warnings.
     """
     warnings: list[str] = []
 
     try:
-        # Add breadcrumb for scan start
         add_breadcrumb(
             f"Starting competitor scan for: {brand}", category="scan", level="info"
         )
 
-        # 1. Ejecutar Lógica de Negocio (AI-First con Fallback)
         scan_report, brand_context = await run_compas_scan(brand)
 
-        # Calculate metrics
         total_competitors = len(scan_report.HDA_Competitors) + len(
             scan_report.LDA_Competitors
         )
 
-        # Add breadcrumb for scan completion
         add_breadcrumb(
             f"Scan completed: {total_competitors} competitors found",
             category="scan",
@@ -173,7 +141,7 @@ async def scan_competitors(
             },
         )
 
-        # 2. Persistencia Opcional (No crítica)
+        # Persist to database (optional — does not block the response)
         if os.environ.get("SUPABASE_URL"):
             try:
                 save_scan_results(brand, scan_report.model_dump())
@@ -181,10 +149,7 @@ async def scan_competitors(
                     "Results saved to database", category="database", level="info"
                 )
             except Exception as db_error:
-                warning_msg = (
-                    f"Database persistence failed (non-critical): {str(db_error)}"
-                )
-                print(f"⚠️ {warning_msg}")
+                print(f"⚠️ Database persistence failed (non-critical): {db_error}")
                 warnings.append("Could not save to database (continuing with scan)")
                 add_breadcrumb(
                     "Database save failed",
@@ -195,15 +160,13 @@ async def scan_competitors(
         else:
             print("ℹ️ Supabase not configured. Skipping persistence.")
 
-        # Track successful scan in Sentry
         track_scan_event(
             brand=brand,
             competitors_found=total_competitors,
-            strategy="ai_first",  # Could be dynamic based on actual strategy used
+            strategy="ai_first",
             success=True,
         )
 
-        # 3. Respuesta Exitosa
         return ScanResponse(
             status="success",
             target=brand,
@@ -214,214 +177,54 @@ async def scan_competitors(
         )
 
     except Exception as e:
-        # Critical error in business logic
-        print(f"❌ Critical Error in Scan: {e}")
-
-        # Capture exception with context
+        print(f"❌ Critical error in scan: {e}")
         capture_exception(
-            e, brand=brand, endpoint="scan_competitors", error_type=type(e).__name__
+            e, brand=brand, endpoint="_execute_scan", error_type=type(e).__name__
         )
-
-        # Track failed scan
         track_scan_event(
             brand=brand, competitors_found=0, strategy="unknown", success=False
         )
-
         raise HTTPException(status_code=500, detail="Error processing competitor scan.")
 
 
-@api_router.get("/health", response_model=HealthCheckResponse, summary="Health Check")
-async def health_check():
-    """Endpoint para verificar que el servicio está funcionando y estado de observabilidad."""
-    return HealthCheckResponse(
-        status="healthy",
-        service="CompasScan API",
-        version="2.0.0",
-        environment=os.environ.get("VERCEL_ENV", "local"),
-        observability=observability_status,
-    )
-
+# --- Endpoints ---
 
 @api_router.get(
     "/scan",
     response_model=ScanResponse,
-    summary="Escanear competidores de una marca (endpoint específico)",
+    summary="Scan competitors for a brand",
 )
-async def scan_competitors_endpoint(
+async def scan_competitors(
     brand: str = Query(
         ...,
-        description="Nombre o URL de la marca objetivo (ej. 'Hulu' o 'hulu.com')",
+        description="Brand name or URL to scan (e.g. 'Hulu' or 'hulu.com')",
         min_length=2,
         example="Hulu",
     ),
 ):
-    """Endpoint específico para escanear competidores - reutiliza lógica principal"""
-    return await scan_competitors(brand)
     """
-    Endpoint específico para escanear competidores de una marca.
+    Scan and identify competitors for a given brand.
 
-    Este endpoint resuelve el problema de query parameters con el proxy de Next.js.
-    Usa una ruta explícita /api/scan en lugar de /api/ con query params.
+    **AI-First strategy:**
+    1. Queries Gemini 2.0 Flash to get structured competitor candidates (HDA/LDA).
+    2. Falls back to Brave Search API with signal-based classification if AI fails.
 
-    **Parámetros:**
-    - `brand`: Nombre de la marca (ej. 'Hulu') o dominio (ej. 'hulu.com')
-
-    **Respuesta:**
-    - `HDA_Competitors`: Competidores de alto dominio/autoridad (gigantes digitales)
-    - `LDA_Competitors`: Competidores de nicho o emergentes
-    - `Discarded_Candidates`: Candidatos rechazados con razón
-    - `warnings`: Advertencias no críticas (ej. error de persistencia)
+    **Response fields:**
+    - `HDA_Competitors`: High-authority competitors (market leaders).
+    - `LDA_Competitors`: Niche or emerging competitors.
+    - `Discarded_Candidates`: Rejected candidates with reasons.
+    - `warnings`: Non-critical warnings (e.g. database persistence failure).
     """
-    warnings: list[str] = []
-
-    try:
-        # Add breadcrumb for scan start
-        add_breadcrumb(
-            f"Starting competitor scan for: {brand}", category="scan", level="info"
-        )
-
-        # 1. Ejecutar Lógica de Negocio (AI-First con Fallback)
-        scan_report, brand_context = await run_compas_scan(brand)
-
-        # Calculate metrics
-        total_competitors = len(scan_report.HDA_Competitors) + len(
-            scan_report.LDA_Competitors
-        )
-
-        # Add breadcrumb for scan completion
-        add_breadcrumb(
-            f"Scan completed: {total_competitors} competitors found",
-            category="scan",
-            level="info",
-            data={
-                "hda_count": len(scan_report.HDA_Competitors),
-                "lda_count": len(scan_report.LDA_Competitors),
-                "discarded": len(scan_report.Discarded_Candidates),
-            },
-        )
-
-        # 2. Persistencia Opcional (No crítica)
-        if os.environ.get("SUPABASE_URL"):
-            try:
-                save_scan_results(brand, scan_report.model_dump())
-                add_breadcrumb(
-                    "Results saved to database", category="database", level="info"
-                )
-            except Exception as db_error:
-                warning_msg = (
-                    f"Database persistence failed (non-critical): {str(db_error)}"
-                )
-                print(f"⚠️ {warning_msg}")
-                warnings.append("Could not save to database (continuing with scan)")
-                add_breadcrumb(
-                    "Database save failed",
-                    category="database",
-                    level="warning",
-                    data={"error": str(db_error)},
-                )
-        else:
-            print("ℹ️ Supabase not configured. Skipping persistence.")
-
-        # Track successful scan in Sentry
-        track_scan_event(
-            brand=brand,
-            competitors_found=total_competitors,
-            strategy="ai_first",  # Could be dynamic based on actual strategy used
-            success=True,
-        )
-
-        # 3. Respuesta Exitosa
-        return ScanResponse(
-            status="success",
-            target=brand,
-            data=scan_report,
-            message="Scan completed successfully.",
-            warnings=warnings if warnings else None,
-            brand_context=brand_context,
-        )
-
-    except Exception as e:
-        # Critical error in business logic
-        print(f"❌ Critical Error in Scan: {e}")
-
-        # Capture exception with context
-        capture_exception(
-            e,
-            brand=brand,
-            endpoint="scan_competitors_endpoint",
-            error_type=type(e).__name__,
-        )
-
-        # Track failed scan
-        track_scan_event(
-            brand=brand, competitors_found=0, strategy="unknown", success=False
-        )
-
-        raise HTTPException(status_code=500, detail="Error processing competitor scan.")
+    return await _execute_scan(brand)
 
 
-@api_router.get("/sentry-debug", summary="Sentry Debug - Trigger Test Error")
-async def trigger_sentry_error():
-    """
-    Endpoint de verificación de Sentry.
-
-    Genera un error intencional para probar que:
-    - El error se captura correctamente en Sentry
-    - Se crea una transacción en Performance
-    - El error se asocia a la transacción
-
-    ⚠️ Solo para testing. Eliminar en producción.
-    """
-    _ = 1 / 0  # noqa: F841 - Intentional error for Sentry testing
-    return {"status": "This should never be reached"}
-
-
-# Include API router with /api prefix
-app.include_router(api_router)
-
-
-# Sentry debug endpoint - Testing direct on app
-@app.get("/test-error")
-async def test_error():
-    """Simple test endpoint."""
-    raise ValueError("Test error for Sentry!")
-
-
-# Sentry debug endpoint según docs de Sentry
-@app.get("/sentry-debug")
-async def trigger_error():
-    """Sentry verification endpoint - as per docs."""
-    _ = 1 / 0  # noqa: F841 - Intentional error for Sentry testing
-
-
-# Also include routes without prefix for local development
-@app.get("/", response_model=ScanResponse, include_in_schema=False)
-async def scan_competitors_root(
-    brand: str = Query(..., min_length=2),
-):
-    """Root endpoint for local development (redirects to /api/)."""
-    warnings: list[str] = []
-    scan_report, brand_context = await run_compas_scan(brand)
-
-    if os.environ.get("SUPABASE_URL"):
-        try:
-            save_scan_results(brand, scan_report.model_dump())
-        except Exception:
-            warnings.append("Could not save to database (continuing with scan)")
-
-    return ScanResponse(
-        status="success",
-        target=brand,
-        data=scan_report,
-        message="Scan completed successfully.",
-        warnings=warnings if warnings else None,
-        brand_context=brand_context,
-    )
-
-
-@app.get("/health", response_model=HealthCheckResponse, include_in_schema=False)
-async def health_check_root():
-    """Root health endpoint for local development."""
+@api_router.get(
+    "/health",
+    response_model=HealthCheckResponse,
+    summary="Health check",
+)
+async def health_check():
+    """Return service health status and observability configuration."""
     return HealthCheckResponse(
         status="healthy",
         service="CompasScan API",
@@ -431,5 +234,29 @@ async def health_check_root():
     )
 
 
-# --- Vercel Handler (ASGI Export) ---
-# Vercel detecta automáticamente la variable 'app' como ASGI application
+# Register the API router
+app.include_router(api_router)
+
+
+# --- Local development fallback routes (no /api prefix) ---
+# These allow running the backend directly with uvicorn without a Next.js proxy.
+
+@app.get("/", response_model=ScanResponse, include_in_schema=False)
+async def scan_competitors_local(brand: str = Query(..., min_length=2)):
+    """Local dev fallback for scan (mirrors /api/scan)."""
+    return await _execute_scan(brand)
+
+
+@app.get("/health", response_model=HealthCheckResponse, include_in_schema=False)
+async def health_check_local():
+    """Local dev fallback for health check (mirrors /api/health)."""
+    return HealthCheckResponse(
+        status="healthy",
+        service="CompasScan API",
+        version="2.0.0",
+        environment=os.environ.get("VERCEL_ENV", "local"),
+        observability=observability_status,
+    )
+
+
+# Vercel auto-detects the `app` variable as the ASGI application entry point.
