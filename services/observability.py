@@ -11,6 +11,7 @@ Usage:
 """
 
 import os
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -298,7 +299,7 @@ def setup_observability(app: FastAPI) -> dict[str, bool]:
 
 
 # Context helpers for adding custom metadata
-def add_span_context(**kwargs):
+def add_span_context(**kwargs: Any) -> None:
     """Add custom context to current span (Logfire)."""
     if LOGFIRE_AVAILABLE:
         try:
@@ -308,7 +309,7 @@ def add_span_context(**kwargs):
             pass
 
 
-def add_sentry_context(**kwargs):
+def add_sentry_context(**kwargs: Any) -> None:
     """
     Add custom context to Sentry for the current scope.
 
@@ -324,7 +325,7 @@ def add_sentry_context(**kwargs):
             pass
 
 
-def set_sentry_user(user_id: str = None, **extra):
+def set_sentry_user(user_id: str | None = None, **extra: Any) -> None:
     """
     Set user context in Sentry.
 
@@ -334,7 +335,7 @@ def set_sentry_user(user_id: str = None, **extra):
     """
     if SENTRY_AVAILABLE:
         try:
-            user_data = {}
+            user_data: dict[str, Any] = {}
             if user_id:
                 user_data["id"] = user_id
             user_data.update(extra)
@@ -343,7 +344,12 @@ def set_sentry_user(user_id: str = None, **extra):
             pass
 
 
-def add_breadcrumb(message: str, category: str = "info", level: str = "info", **data):
+def add_breadcrumb(
+    message: str,
+    category: str = "info",
+    level: str = "info",
+    data: dict[str, Any] | None = None,
+) -> None:
     """
     Add a breadcrumb to Sentry for better error context.
 
@@ -351,7 +357,7 @@ def add_breadcrumb(message: str, category: str = "info", level: str = "info", **
         message: Breadcrumb message
         category: Category (e.g., "search", "cache", "api")
         level: Level (debug, info, warning, error)
-        **data: Additional structured data
+        data: Additional structured data
     """
     if SENTRY_AVAILABLE:
         try:  # noqa: SIM105
@@ -359,13 +365,13 @@ def add_breadcrumb(message: str, category: str = "info", level: str = "info", **
                 message=message,
                 category=category,
                 level=level,
-                data=data,
+                data=data or {},
             )
         except Exception:
             pass
 
 
-def track_scan_event(brand: str, competitors_found: int, strategy: str, success: bool):
+def track_scan_event(brand: str, competitors_found: int, strategy: str, success: bool) -> None:
     """
     Track a competitor scan event in Sentry.
 
@@ -408,7 +414,7 @@ def track_scan_event(brand: str, competitors_found: int, strategy: str, success:
             pass
 
 
-def capture_exception(error: Exception, **context):
+def capture_exception(error: Exception, **context: Any) -> None:
     """
     Capture exception in all configured observability tools.
 
@@ -438,7 +444,7 @@ def capture_exception(error: Exception, **context):
             pass
 
 
-def capture_message(message: str, level: str = "info", **context):
+def capture_message(message: str, level: str = "info", **context: Any) -> None:
     """
     Capture a message event in Sentry.
 

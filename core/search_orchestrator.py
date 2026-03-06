@@ -149,22 +149,7 @@ def extract_competitor_names(text: str, brand_name: str) -> list[str]:
 
 
 async def search_direct_competitor(name: str) -> Optional[CompetitorCandidate]:
-    """Find the official website of a named competitor."""
-    known_domains: dict[str, str] = {
-        "fubo": "fubo.tv",
-        "paramount": "paramount.com",
-        "sling": "sling.com",
-        "hbo": "hbomax.com",
-        "peacock": "peacocktv.com",
-        "disney": "disneyplus.com",
-    }
-
-    if name in known_domains:
-        url = f"https://www.{known_domains[name]}"
-        return CompetitorCandidate(
-            link=url, clean_url=url, source="direct_search", title=f"{name} Official"
-        )
-
+    """Find the official website of a named competitor via web search."""
     results = await search_web(f"{name} official site", num=1)
     if results:
         link = results[0].get("link", "")

@@ -98,19 +98,22 @@ def _signal_industry_terms(
     """
     Check for industry-relevant terms in the candidate's snippet.
 
-    NOTE: The 'industry_terms' list is generic by default. In practice the
-    classifier works best when brand_context.keywords are set, as those reflect
-    the actual industry of the target brand.
+    Uses brand_context.keywords as the source of industry terms, making the
+    classifier generic across all industries instead of relying on a hardcoded list.
+    Falls back gracefully when no keywords are available.
     """
-    industry_terms = ["streaming", "video", "subscription", "movies", "tv", "watch"]
-    has_industry_terms = any(term in snippet for term in industry_terms)
+    industry_terms = brand_context.keywords
+    if not industry_terms:
+        return False, []
+
     is_clean_domain = len(get_root_domain(url).split(".")) == 2
+    keyword_matches = [kw for kw in industry_terms if kw in snippet]
+    has_industry_terms = bool(keyword_matches)
 
     if not (is_clean_domain and has_industry_terms):
         return False, []
 
     signals = ["Official domain with industry terms"]
-    keyword_matches = [kw for kw in brand_context.keywords if kw in snippet]
     if len(keyword_matches) >= 2:
         signals.append(f"High semantic relevance ({len(keyword_matches)} keyword matches)")
         return True, signals
